@@ -106,6 +106,20 @@ is_jpeg() { [[ "$(od -An -tx1 -N3 "$1" 2>/dev/null | tr -d ' \n')" == "ffd8ff" ]
 # File size in bytes (portable: BSD stat, then GNU stat).
 filesize() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null; }
 
+# Human-readable byte count (handles negatives).
+human() {
+  awk -v b="$1" 'BEGIN{
+    neg=(b<0); if(neg) b=-b; split("B KB MB GB TB PB",u," "); i=1
+    while (b>=1024 && i<6){ b/=1024; i++ }
+    if (i==1) printf "%s%d %s",  (neg?"-":""), b, u[i]
+    else      printf "%s%.1f %s",(neg?"-":""), b, u[i]
+  }'
+}
+
+# Add a kept conversion (original bytes $1, new .jxl bytes $2) to the running
+# totals. Called directly (not in a subshell) so the globals persist.
+tally() { [[ -n "$1" && -n "$2" ]] && { saved_bytes=$((saved_bytes + $1 - $2)); orig_total=$((orig_total + $1)); }; return 0; }
+
 # Copy all extended attributes from $1 to $2 (Finder tags, comments, ...).
 copy_xattrs() {
   local src="$1" dst="$2" attr val
@@ -146,6 +160,7 @@ verify_jxl() {
 # Returns: 0 converted, 2 skipped (already done), 1 failed. Never exits.
 convert_one() {
   local src="$1"
+  if [[ "$src" == "$workdir"/* ]]; then return 2; fi   # never touch our own scratch
   # Benign skips (return 2): expected when sweeping a mixed tree, not failures.
   [[ -f "$src" ]]   || { warn "not a regular file: $src"; return 2; }
   is_jpeg "$src"    || { warn "not a JPEG (bad magic bytes): $src"; return 2; }
@@ -162,11 +177,9 @@ convert_one() {
     # the smaller one. We re-prove the existing .jxl reconstructs THIS original
     # byte-for-byte before removing anything (safer than a blind delete; the
     # size choice never discards an unverified file).
+    local js jp; js=$(filesize "$out"); jp=$(filesize "$src")
     local keep_jxl=1
-    if [[ $allow_larger -eq 0 ]]; then
-      local js jp; js=$(filesize "$out"); jp=$(filesize "$src")
-      [[ -n "$js" && -n "$jp" && $js -ge $jp ]] && keep_jxl=0
-    fi
+    [[ $allow_larger -eq 0 && -n "$js" && -n "$jp" && $js -ge $jp ]] && keep_jxl=0
     if [[ $dry_run -eq 1 ]]; then
       if [[ $keep_jxl -eq 1 ]]; then
         echo "would re-verify existing .jxl and remove original: $src"
@@ -181,8 +194,10 @@ convert_one() {
       return 1
     fi
     if [[ $keep_jxl -eq 1 ]]; then
-      rm "$src" || { warn "re-verified but could not delete original: $src"; return 1; }
-      echo "ok (already converted, re-verified, original removed): $src"
+      rm -f "$src" || { warn "re-verified but could not delete original: $src"; return 1; }
+      local delta=0; [[ -n "$jp" && -n "$js" ]] && delta=$((jp - js))
+      tally "$jp" "$js"
+      echo "ok (already converted, re-verified, original removed): $src (saved $(human "$delta"))"
       return 0
     fi
     rm -f "$out" || { warn "could not remove larger .jxl: $out"; return 1; }
@@ -223,19 +238,26 @@ convert_one() {
     2) warn "ROUND-TRIP MISMATCH, nothing written: $src";  rm -f "$current_tmp"; current_tmp=""; return 1 ;;
   esac
 
+  # Measure both files for the size policy and the savings tally.
+  local js jp; js=$(filesize "$current_tmp"); jp=$(filesize "$src")
+
   # Default: keep the .jxl only if it actually saves space. Otherwise discard it
   # and keep the JPEG (which is then never deleted). --allow-larger overrides.
-  if [[ $allow_larger -eq 0 ]]; then
-    local js jp; js=$(filesize "$current_tmp"); jp=$(filesize "$src")
-    if [[ -n "$js" && -n "$jp" && $js -ge $jp ]]; then
-      rm -f "$current_tmp"; current_tmp=""
-      not_smaller=$((not_smaller+1))
-      echo "kept original (JXL not smaller: ${jp} -> ${js} bytes): $src"
-      return 2
-    fi
+  if [[ $allow_larger -eq 0 && -n "$js" && -n "$jp" && $js -ge $jp ]]; then
+    rm -f "$current_tmp"; current_tmp=""
+    not_smaller=$((not_smaller+1))
+    echo "kept original (JXL not smaller: ${jp} -> ${js} bytes): $src"
+    return 2
   fi
 
-  # 3) atomically publish the verified output, then preserve metadata
+  # 3) atomically publish the verified output, then preserve metadata.
+  # If --force is about to overwrite an existing .jxl, make sure that .jxl isn't
+  # a DIFFERENT image's only copy (e.g. a name collision a.jpg vs a.JPEG on a
+  # case-insensitive volume) -- overwriting that would be irreversible loss.
+  if [[ -e "$out" ]] && ! verify_jxl "$out" "$src"; then
+    warn "refusing to overwrite '$out': it does not reconstruct '$src' (name collision?); kept original"
+    rm -f "$current_tmp"; current_tmp=""; return 1
+  fi
   if ! mv -f "$current_tmp" "$out"; then
     warn "could not finalize output: $out"; rm -f "$current_tmp"; current_tmp=""; return 1
   fi
@@ -255,12 +277,15 @@ convert_one() {
 
   [[ $copy_xattr -eq 1 ]] && copy_xattrs "$src" "$out"
 
-  # 4) delete only after a verified round-trip
+  # 4) record savings, then delete only after a verified round-trip
+  local delta=0; [[ -n "$jp" && -n "$js" ]] && delta=$((jp - js))
   if [[ $delete_original -eq 1 ]]; then
-    rm "$src" || { warn "verified but could not delete original: $src"; return 1; }
-    echo "ok (verified, original removed): $src -> $out"
+    rm -f "$src" || { warn "verified but could not delete original: $src"; return 1; }
+    tally "$jp" "$js"
+    echo "ok (verified, original removed): $src -> $out (saved $(human "$delta"))"
   else
-    echo "ok (verified): $src -> $out"
+    tally "$jp" "$js"
+    echo "ok (verified): $src -> $out (will save $(human "$delta"))"
   fi
   return 0
 }
@@ -285,7 +310,7 @@ enumerate() {
 # --- main loop ---------------------------------------------------------------
 # Read via process substitution (not a pipe) so the counters live in this
 # shell and survive the loop.
-ok=0; skipped=0; failed=0; mtime_only=0; no_ts=0; not_smaller=0
+ok=0; skipped=0; failed=0; mtime_only=0; no_ts=0; not_smaller=0; saved_bytes=0; orig_total=0
 while IFS= read -r -d '' f; do
   rc=0; convert_one "$f" || rc=$?
   case $rc in
@@ -306,4 +331,16 @@ fi
 [[ $mtime_only -gt 0 ]]  && echo "  (of those, $mtime_only kept modification time only -- creation date not set, e.g. on SMB)"
 [[ $no_ts -gt 0 ]]       && echo "  ($no_ts had no timestamps preserved)"
 [[ $not_smaller -gt 0 ]] && echo "  ($not_smaller kept as JPEG -- JXL was not smaller; use --allow-larger to force conversion)"
+if [[ $dry_run -eq 0 && $ok -gt 0 ]]; then
+  if [[ $saved_bytes -lt 0 ]]; then
+    echo "net change: library GREW by $(human $((-saved_bytes))) (--allow-larger kept larger .jxl files)"
+  else
+    pct=$(awk -v s="$saved_bytes" -v o="$orig_total" 'BEGIN{ printf "%.0f", (o>0 ? s*100/o : 0) }')
+    if [[ $delete_original -eq 1 ]]; then
+      echo "space saved: $(human "$saved_bytes")  (${pct}% smaller across $ok file(s))"
+    else
+      echo "space to be saved once originals are removed: $(human "$saved_bytes")  (${pct}% smaller across $ok file(s))"
+    fi
+  fi
+fi
 [[ $failed -eq 0 ]]
