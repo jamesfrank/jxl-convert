@@ -20,6 +20,11 @@
 # EXIF/XMP/ICC and the exact original JPEG bytes are reconstructable from the
 # .jxl, so a passing round-trip means zero information loss.
 #
+# By default a .jxl is kept only if it is actually smaller than the source JPEG
+# (lossless transcoding can occasionally produce a LARGER file -- e.g. for tiny
+# thumbnails or already-optimized/progressive JPEGs). When it is not smaller the
+# original JPEG is kept instead. Pass --allow-larger to keep every .jxl.
+#
 # Usage:
 #   ./convert.sh [options] PATH [PATH ...]
 #
@@ -33,6 +38,7 @@
 #                  existing .jxl against the original first).
 #   --no-xattr     Do not copy extended attributes to the .jxl.
 #   --force        Overwrite an existing .jxl output.
+#   --allow-larger Keep the .jxl even when it is not smaller than the source.
 #   --dry-run, -n  Show what would happen; make no changes.
 #   -h, --help     Show this help.
 #
@@ -48,6 +54,7 @@ delete_original=0
 copy_xattr=1
 force=0
 dry_run=0
+allow_larger=0
 
 die()  { printf 'error: %s\n' "$1" >&2; exit 1; }
 warn() { printf 'skip: %s\n'  "$1" >&2; }
@@ -59,11 +66,12 @@ usage() { sed -n '2,/^set -euo/{/^set -euo/!p;}' "$0" | sed 's/^# \{0,1\}//'; ex
 targets=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --delete)     delete_original=1 ;;
-    --no-xattr)   copy_xattr=0 ;;
-    --force)      force=1 ;;
-    --dry-run|-n) dry_run=1 ;;
-    -h|--help)    usage 0 ;;
+    --delete)       delete_original=1 ;;
+    --no-xattr)     copy_xattr=0 ;;
+    --force)        force=1 ;;
+    --allow-larger) allow_larger=1 ;;
+    --dry-run|-n)   dry_run=1 ;;
+    -h|--help)      usage 0 ;;
     --)         shift; targets+=("$@"); break ;;
     -*)         die "unknown option: $1 (try --help)" ;;
     *)          targets+=("$1") ;;
@@ -94,6 +102,9 @@ trap 'exit 130' INT TERM   # stop the whole run; the EXIT trap then cleans up
 
 # First three bytes of every JPEG are FF D8 FF.
 is_jpeg() { [[ "$(od -An -tx1 -N3 "$1" 2>/dev/null | tr -d ' \n')" == "ffd8ff" ]]; }
+
+# File size in bytes (portable: BSD stat, then GNU stat).
+filesize() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null; }
 
 # Copy all extended attributes from $1 to $2 (Finder tags, comments, ...).
 copy_xattrs() {
@@ -147,30 +158,47 @@ convert_one() {
     if [[ $delete_original -eq 0 ]]; then
       echo "already done (skip): $out"; return 2
     fi
-    # --delete on an already-converted file: re-prove the existing .jxl
-    # reconstructs THIS original byte-for-byte, then remove the original. This
-    # makes the "convert now, delete later" workflow work, and is safer than a
-    # blind delete -- it refuses if the existing .jxl doesn't match.
+    # --delete on an already-converted file. Keep just one file -- by default
+    # the smaller one. We re-prove the existing .jxl reconstructs THIS original
+    # byte-for-byte before removing anything (safer than a blind delete; the
+    # size choice never discards an unverified file).
+    local keep_jxl=1
+    if [[ $allow_larger -eq 0 ]]; then
+      local js jp; js=$(filesize "$out"); jp=$(filesize "$src")
+      [[ -n "$js" && -n "$jp" && $js -ge $jp ]] && keep_jxl=0
+    fi
     if [[ $dry_run -eq 1 ]]; then
-      echo "would re-verify existing .jxl and remove original: $src"; return 0
+      if [[ $keep_jxl -eq 1 ]]; then
+        echo "would re-verify existing .jxl and remove original: $src"
+      else
+        echo "would remove larger .jxl and keep original: $src"
+      fi
+      return 0
     fi
     local vrc=0; verify_jxl "$out" "$src" || vrc=$?
     if [[ $vrc -ne 0 ]]; then
-      warn "existing .jxl does NOT reconstruct this original; keeping original: $src -> $out"
+      warn "existing .jxl does NOT reconstruct this original; keeping both: $src -> $out"
       return 1
     fi
-    rm "$src" || { warn "re-verified but could not delete original: $src"; return 1; }
-    echo "ok (already converted, re-verified, original removed): $src"
-    return 0
+    if [[ $keep_jxl -eq 1 ]]; then
+      rm "$src" || { warn "re-verified but could not delete original: $src"; return 1; }
+      echo "ok (already converted, re-verified, original removed): $src"
+      return 0
+    fi
+    rm -f "$out" || { warn "could not remove larger .jxl: $out"; return 1; }
+    not_smaller=$((not_smaller+1))
+    echo "kept original (existing .jxl was not smaller, removed it): $src"
+    return 2
   fi
 
   # --dry-run: report the plan for this file and change nothing.
   if [[ $dry_run -eq 1 ]]; then
     local over=""; [[ -e "$out" ]] && over=" (would overwrite existing)"
+    local cond=""; [[ $allow_larger -eq 0 ]] && cond=" if smaller"
     if [[ $delete_original -eq 1 ]]; then
-      echo "would convert + remove original: $src -> $out$over"
+      echo "would convert${cond} + remove original: $src -> $out$over"
     else
-      echo "would convert: $src -> $out$over"
+      echo "would convert${cond}: $src -> $out$over"
     fi
     return 0
   fi
@@ -194,6 +222,18 @@ convert_one() {
     1) warn "djxl reconstruction failed: $src";           rm -f "$current_tmp"; current_tmp=""; return 1 ;;
     2) warn "ROUND-TRIP MISMATCH, nothing written: $src";  rm -f "$current_tmp"; current_tmp=""; return 1 ;;
   esac
+
+  # Default: keep the .jxl only if it actually saves space. Otherwise discard it
+  # and keep the JPEG (which is then never deleted). --allow-larger overrides.
+  if [[ $allow_larger -eq 0 ]]; then
+    local js jp; js=$(filesize "$current_tmp"); jp=$(filesize "$src")
+    if [[ -n "$js" && -n "$jp" && $js -ge $jp ]]; then
+      rm -f "$current_tmp"; current_tmp=""
+      not_smaller=$((not_smaller+1))
+      echo "kept original (JXL not smaller: ${jp} -> ${js} bytes): $src"
+      return 2
+    fi
+  fi
 
   # 3) atomically publish the verified output, then preserve metadata
   if ! mv -f "$current_tmp" "$out"; then
@@ -245,7 +285,7 @@ enumerate() {
 # --- main loop ---------------------------------------------------------------
 # Read via process substitution (not a pipe) so the counters live in this
 # shell and survive the loop.
-ok=0; skipped=0; failed=0; mtime_only=0; no_ts=0
+ok=0; skipped=0; failed=0; mtime_only=0; no_ts=0; not_smaller=0
 while IFS= read -r -d '' f; do
   rc=0; convert_one "$f" || rc=$?
   case $rc in
@@ -263,6 +303,7 @@ if [[ $dry_run -eq 1 ]]; then
 else
   echo "converted: $ok   skipped: $skipped   failed: $failed"
 fi
-[[ $mtime_only -gt 0 ]] && echo "  (of those, $mtime_only kept modification time only -- creation date not set, e.g. on SMB)"
-[[ $no_ts -gt 0 ]]      && echo "  ($no_ts had no timestamps preserved)"
+[[ $mtime_only -gt 0 ]]  && echo "  (of those, $mtime_only kept modification time only -- creation date not set, e.g. on SMB)"
+[[ $no_ts -gt 0 ]]       && echo "  ($no_ts had no timestamps preserved)"
+[[ $not_smaller -gt 0 ]] && echo "  ($not_smaller kept as JPEG -- JXL was not smaller; use --allow-larger to force conversion)"
 [[ $failed -eq 0 ]]
