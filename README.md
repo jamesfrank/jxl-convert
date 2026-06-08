@@ -34,7 +34,9 @@ copy of an image.
   searched recursively for `*.jpg`/`*.jpeg` (case-insensitive). Everything else
   (videos, RAW, PNG, HEIC, symlinks) is left untouched.
 - **Space report.** Shows per-file savings and a total at the end.
-- **Dry-run mode** to preview exactly what would happen, changing nothing.
+- **Dry-run mode** that reports the *real* space saving — it transcodes into
+  scratch space to measure, but changes none of your files (so it takes about as
+  long as a real run).
 
 ## Requirements
 
@@ -72,7 +74,7 @@ Recommended workflow for a whole library:
 | `--no-xattr` | Do not copy extended attributes to the `.jxl`. |
 | `--force` | Overwrite an existing `.jxl` (refuses if it doesn't reconstruct the source — collision guard). |
 | `--allow-larger` | Keep the `.jxl` even when it is not smaller than the source. |
-| `--dry-run`, `-n` | Show what would happen; make no changes. |
+| `--dry-run`, `-n` | Preview the plan and the real space saving (transcodes into scratch to measure; changes nothing). |
 | `-h`, `--help` | Show help. |
 
 Exit status is non-zero if any file failed.

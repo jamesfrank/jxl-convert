@@ -39,7 +39,8 @@
 #   --no-xattr     Do not copy extended attributes to the .jxl.
 #   --force        Overwrite an existing .jxl output.
 #   --allow-larger Keep the .jxl even when it is not smaller than the source.
-#   --dry-run, -n  Show what would happen; make no changes.
+#   --dry-run, -n  Preview the plan and the real space saving (it transcodes
+#                  into scratch space to measure, but changes none of your files).
 #   -h, --help     Show this help.
 #
 # Examples:
@@ -180,9 +181,11 @@ convert_one() {
     local js jp; js=$(filesize "$out"); jp=$(filesize "$src")
     local keep_jxl=1
     [[ $allow_larger -eq 0 && -n "$js" && -n "$jp" && $js -ge $jp ]] && keep_jxl=0
+    local delta=0; [[ -n "$jp" && -n "$js" ]] && delta=$((jp - js))
     if [[ $dry_run -eq 1 ]]; then
       if [[ $keep_jxl -eq 1 ]]; then
-        echo "would re-verify existing .jxl and remove original: $src"
+        tally "$jp" "$js"
+        echo "would re-verify existing .jxl and remove original: $src (would save $(human "$delta"))"
       else
         echo "would remove larger .jxl and keep original: $src"
       fi
@@ -195,7 +198,6 @@ convert_one() {
     fi
     if [[ $keep_jxl -eq 1 ]]; then
       rm -f "$src" || { warn "re-verified but could not delete original: $src"; return 1; }
-      local delta=0; [[ -n "$jp" && -n "$js" ]] && delta=$((jp - js))
       tally "$jp" "$js"
       echo "ok (already converted, re-verified, original removed): $src (saved $(human "$delta"))"
       return 0
@@ -206,54 +208,62 @@ convert_one() {
     return 2
   fi
 
-  # --dry-run: report the plan for this file and change nothing.
+  # Fresh conversion. Both dry-run and real runs encode + verify + measure here,
+  # so a dry run reports the REAL saving (and any real would-be failure). They
+  # differ only in whether the result is published. In dry-run we encode into the
+  # scratch dir, leaving the source tree completely untouched.
+  local tmp
   if [[ $dry_run -eq 1 ]]; then
-    local over=""; [[ -e "$out" ]] && over=" (would overwrite existing)"
-    local cond=""; [[ $allow_larger -eq 0 ]] && cond=" if smaller"
+    tmp="$workdir/dry.jxl"; rm -f "$tmp"
+  else
+    # Real run: temp in the source dir so the publish is an atomic same-fs rename.
+    # The final .jxl thus only ever exists complete and verified; an interrupted
+    # run leaves a stray temp (auto-cleaned), never a half-written .jxl.
+    current_tmp=$(mktemp "$(dirname "$src")/.jxltmp.XXXXXX") \
+      || { warn "mktemp failed: $src"; return 1; }
+    tmp="$current_tmp"
+  fi
+
+  # 1) lossless transcode (quiet; surface cjxl's own error only on failure)
+  if ! cjxl --lossless_jpeg=1 "$src" "$tmp" >/dev/null 2>"$workdir/cjxl.err"; then
+    warn "cjxl failed (not losslessly transcodable?): $src"
+    [[ -s "$workdir/cjxl.err" ]] && sed 's/^/    cjxl: /' "$workdir/cjxl.err" >&2
+    rm -f "$tmp"; current_tmp=""; return 1
+  fi
+  # 2) prove losslessness: reconstruct and compare byte-for-byte
+  local vrc=0; verify_jxl "$tmp" "$src" || vrc=$?
+  case $vrc in
+    1) warn "djxl reconstruction failed: $src";           rm -f "$tmp"; current_tmp=""; return 1 ;;
+    2) warn "ROUND-TRIP MISMATCH, nothing written: $src";  rm -f "$tmp"; current_tmp=""; return 1 ;;
+  esac
+
+  # 3) measure, then apply the size policy
+  local js jp; js=$(filesize "$tmp"); jp=$(filesize "$src")
+  local delta=0; [[ -n "$js" && -n "$jp" ]] && delta=$((jp - js))
+  if [[ $allow_larger -eq 0 && -n "$js" && -n "$jp" && $js -ge $jp ]]; then
+    rm -f "$tmp"; current_tmp=""
+    not_smaller=$((not_smaller+1))
+    local verb="kept"; [[ $dry_run -eq 1 ]] && verb="would keep"
+    echo "$verb original (JXL not smaller: ${jp} -> ${js} bytes): $src"
+    return 2
+  fi
+
+  # 4) dry-run: the .jxl would be kept; report the real saving and change nothing
+  if [[ $dry_run -eq 1 ]]; then
+    rm -f "$tmp"
+    tally "$jp" "$js"
     if [[ $delete_original -eq 1 ]]; then
-      echo "would convert${cond} + remove original: $src -> $out$over"
+      echo "would convert + remove original: $src -> $out (would save $(human "$delta"))"
     else
-      echo "would convert${cond}: $src -> $out$over"
+      echo "would convert: $src -> $out (would save $(human "$delta"))"
     fi
     return 0
   fi
 
-  # Encode and verify against TEMP files, then atomically rename into place.
-  # The final .jxl thus only ever exists as a complete, verified file: an
-  # interrupted run leaves a stray temp (auto-cleaned), never a half-written
-  # .jxl that a later run would wrongly treat as "already done".
-  current_tmp=$(mktemp "$(dirname "$src")/.jxltmp.XXXXXX") \
-    || { warn "mktemp failed: $src"; return 1; }
-
-  # 1) lossless transcode (quiet; surface cjxl's own error only on failure)
-  if ! cjxl --lossless_jpeg=1 "$src" "$current_tmp" >/dev/null 2>"$workdir/cjxl.err"; then
-    warn "cjxl failed (not losslessly transcodable?): $src"
-    [[ -s "$workdir/cjxl.err" ]] && sed 's/^/    cjxl: /' "$workdir/cjxl.err" >&2
-    rm -f "$current_tmp"; current_tmp=""; return 1
-  fi
-  # 2) prove losslessness: reconstruct and compare byte-for-byte
-  local vrc=0; verify_jxl "$current_tmp" "$src" || vrc=$?
-  case $vrc in
-    1) warn "djxl reconstruction failed: $src";           rm -f "$current_tmp"; current_tmp=""; return 1 ;;
-    2) warn "ROUND-TRIP MISMATCH, nothing written: $src";  rm -f "$current_tmp"; current_tmp=""; return 1 ;;
-  esac
-
-  # Measure both files for the size policy and the savings tally.
-  local js jp; js=$(filesize "$current_tmp"); jp=$(filesize "$src")
-
-  # Default: keep the .jxl only if it actually saves space. Otherwise discard it
-  # and keep the JPEG (which is then never deleted). --allow-larger overrides.
-  if [[ $allow_larger -eq 0 && -n "$js" && -n "$jp" && $js -ge $jp ]]; then
-    rm -f "$current_tmp"; current_tmp=""
-    not_smaller=$((not_smaller+1))
-    echo "kept original (JXL not smaller: ${jp} -> ${js} bytes): $src"
-    return 2
-  fi
-
-  # 3) atomically publish the verified output, then preserve metadata.
-  # If --force is about to overwrite an existing .jxl, make sure that .jxl isn't
-  # a DIFFERENT image's only copy (e.g. a name collision a.jpg vs a.JPEG on a
-  # case-insensitive volume) -- overwriting that would be irreversible loss.
+  # 5) atomically publish. If --force is about to overwrite an existing .jxl, make
+  # sure that .jxl isn't a DIFFERENT image's only copy (e.g. a name collision
+  # a.jpg vs a.JPEG on a case-insensitive volume) -- overwriting that would be
+  # irreversible loss.
   if [[ -e "$out" ]] && ! verify_jxl "$out" "$src"; then
     warn "refusing to overwrite '$out': it does not reconstruct '$src' (name collision?); kept original"
     rm -f "$current_tmp"; current_tmp=""; return 1
@@ -277,8 +287,7 @@ convert_one() {
 
   [[ $copy_xattr -eq 1 ]] && copy_xattrs "$src" "$out"
 
-  # 4) record savings, then delete only after a verified round-trip
-  local delta=0; [[ -n "$jp" && -n "$js" ]] && delta=$((jp - js))
+  # 6) record savings, then delete only after a verified round-trip
   if [[ $delete_original -eq 1 ]]; then
     rm -f "$src" || { warn "verified but could not delete original: $src"; return 1; }
     tally "$jp" "$js"
@@ -324,19 +333,25 @@ done < <(enumerate)
 
 echo "---"
 if [[ $dry_run -eq 1 ]]; then
-  echo "DRY RUN: would convert $ok, would skip $skipped   (nothing was changed)"
+  echo "DRY RUN: would convert $ok, would skip $skipped, would fail $failed   (nothing was changed)"
 else
   echo "converted: $ok   skipped: $skipped   failed: $failed"
 fi
 [[ $mtime_only -gt 0 ]]  && echo "  (of those, $mtime_only kept modification time only -- creation date not set, e.g. on SMB)"
 [[ $no_ts -gt 0 ]]       && echo "  ($no_ts had no timestamps preserved)"
 [[ $not_smaller -gt 0 ]] && echo "  ($not_smaller kept as JPEG -- JXL was not smaller; use --allow-larger to force conversion)"
-if [[ $dry_run -eq 0 && $ok -gt 0 ]]; then
+if [[ $ok -gt 0 ]]; then
   if [[ $saved_bytes -lt 0 ]]; then
-    echo "net change: library GREW by $(human $((-saved_bytes))) (--allow-larger kept larger .jxl files)"
+    if [[ $dry_run -eq 1 ]]; then
+      echo "net change: library would GROW by $(human $((-saved_bytes))) (--allow-larger keeps larger .jxl files)"
+    else
+      echo "net change: library GREW by $(human $((-saved_bytes))) (--allow-larger kept larger .jxl files)"
+    fi
   else
     pct=$(awk -v s="$saved_bytes" -v o="$orig_total" 'BEGIN{ printf "%.0f", (o>0 ? s*100/o : 0) }')
-    if [[ $delete_original -eq 1 ]]; then
+    if [[ $dry_run -eq 1 ]]; then
+      echo "would save: $(human "$saved_bytes")  (${pct}% smaller across $ok file(s))"
+    elif [[ $delete_original -eq 1 ]]; then
       echo "space saved: $(human "$saved_bytes")  (${pct}% smaller across $ok file(s))"
     else
       echo "space to be saved once originals are removed: $(human "$saved_bytes")  (${pct}% smaller across $ok file(s))"
