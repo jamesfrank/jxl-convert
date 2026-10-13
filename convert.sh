@@ -107,6 +107,9 @@ is_jpeg() { [[ "$(od -An -tx1 -N3 "$1" 2>/dev/null | tr -d ' \n')" == "ffd8ff" ]
 # File size in bytes (portable: BSD stat, then GNU stat).
 filesize() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null; }
 
+# Permission bits in octal (portable: BSD stat, then GNU stat).
+filemode() { stat -f%Lp "$1" 2>/dev/null || stat -c%a "$1" 2>/dev/null; }
+
 # Human-readable byte count (handles negatives).
 human() {
   awk -v b="$1" 'BEGIN{
@@ -268,6 +271,10 @@ convert_one() {
     warn "refusing to overwrite '$out': it does not reconstruct '$src' (name collision?); kept original"
     rm -f "$current_tmp"; current_tmp=""; return 1
   fi
+  # mktemp creates the temp 0600; give it the source's mode before publishing so
+  # the .jxl never appears with tighter permissions than the JPEG it replaces.
+  # Best-effort, like the timestamps.
+  local mode; mode=$(filemode "$src") && [[ -n "$mode" ]] && chmod "$mode" "$current_tmp" 2>/dev/null || true
   if ! mv -f "$current_tmp" "$out"; then
     warn "could not finalize output: $out"; rm -f "$current_tmp"; current_tmp=""; return 1
   fi

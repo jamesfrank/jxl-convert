@@ -29,7 +29,8 @@ copy of an image.
   JPEG is kept. Override with `--allow-larger`.
 - **Metadata preservation.** Restores macOS created + modified timestamps
   (falls back to copying the modification time via `touch -r` on network shares)
-  and copies extended attributes (Finder tags, comments).
+  and copies extended attributes (Finder tags, comments). The `.jxl` also gets
+  the source file's permission bits.
 - **Directory recursion.** Point it at files or directories; directories are
   searched recursively for `*.jpg`/`*.jpeg` (case-insensitive). Everything else
   (videos, RAW, PNG, HEIC, symlinks) is left untouched.
